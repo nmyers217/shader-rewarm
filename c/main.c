@@ -185,12 +185,23 @@ static int cmd_run(int argc, char **argv) {
         setenv("__GL_SHADER_DISK_CACHE_PATH", st.cache_dir, 1);
         setenv("__GL_SHADER_DISK_CACHE_SIZE", "10737418240", 1);
         setenv("__GL_SHADER_DISK_CACHE_SKIP_CLEANUP", "1", 1);
-        /* NVIDIA ignores __GL_SHADER_DISK_CACHE_READ_ONLY_APP_NAME unless
-         * __GL_SHADER_DISK_CACHE_APP_NAME is also explicitly set! */
-        const char *cur_app = getenv("__GL_SHADER_DISK_CACHE_APP_NAME");
-        if (!cur_app || !cur_app[0] || strcmp(cur_app, app_name) == 0)
-            setenv("__GL_SHADER_DISK_CACHE_APP_NAME", live_name, 1);
-        setenv("__GL_SHADER_DISK_CACHE_READ_ONLY_APP_NAME", app_name, 1);
+
+        /* Only switch APP_NAME / READ_ONLY_APP_NAME when a prewarmed cache for
+         * the live driver actually exists, so wrapping an already-warm game
+         * before its first rewarm preserves its existing NVIDIA GLCache. */
+        sr_game_status_t gs;
+        memset(&gs, 0, sizeof(gs));
+        sr_inspect_nvidia_cache(st.cache_dir, id, &st, &gpu, &gs);
+        if (gs.prewarm_present &&
+            st.driver_version[0] &&
+            strcmp(st.driver_version, gpu.driver_version) == 0) {
+            /* NVIDIA ignores __GL_SHADER_DISK_CACHE_READ_ONLY_APP_NAME unless
+             * __GL_SHADER_DISK_CACHE_APP_NAME is also explicitly set. */
+            const char *cur_app = getenv("__GL_SHADER_DISK_CACHE_APP_NAME");
+            if (!cur_app || !cur_app[0] || strcmp(cur_app, app_name) == 0)
+                setenv("__GL_SHADER_DISK_CACHE_APP_NAME", live_name, 1);
+            setenv("__GL_SHADER_DISK_CACHE_READ_ONLY_APP_NAME", app_name, 1);
+        }
     } else {
         setenv("MESA_SHADER_CACHE_DISABLE", "false", 1);
         setenv("MESA_SHADER_CACHE_DIR", st.cache_dir, 1);

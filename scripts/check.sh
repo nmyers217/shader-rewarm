@@ -61,8 +61,11 @@ GPU_VENDOR="$("$BIN" status --json | python3 -c 'import json,sys; print(json.loa
 if [ "$GPU_VENDOR" = "nvidia" ]; then
     grep -q "^__GL_SHADER_DISK_CACHE=1$" "$ENV_DUMP"
     grep -q "^__GL_SHADER_DISK_CACHE_PATH=$CACHE_CUSTOM$" "$ENV_DUMP"
-    grep -q "^__GL_SHADER_DISK_CACHE_APP_NAME=sr_testgame_live$" "$ENV_DUMP"
-    grep -q "^__GL_SHADER_DISK_CACHE_READ_ONLY_APP_NAME=sr_testgame$" "$ENV_DUMP"
+    # Before first rewarm, existing warm NVIDIA cache should not be bypassed
+    if grep -q "^__GL_SHADER_DISK_CACHE_READ_ONLY_APP_NAME=" "$ENV_DUMP"; then
+        echo "FAIL: READ_ONLY_APP_NAME was set before any prewarm cache existed"
+        exit 1
+    fi
 fi
 
 STATUS_NO_FOZ="$("$BIN" status testgame --json)"
@@ -127,6 +130,12 @@ PY
         exit 1
     fi
     echo "    Verified VK_LAYER_SR_filter hides VK_NV_push_constant_bank from fossilize_replay"
+
+    # Verify 'shader-rewarm run' now attaches both APP_NAME and READ_ONLY_APP_NAME
+    ENV_WARM="$TMP/env-warm.txt"
+    "$BIN" run testgame --cache "$CACHE_CUSTOM" -- /usr/bin/env >"$ENV_WARM"
+    grep -q "^__GL_SHADER_DISK_CACHE_APP_NAME=sr_testgame_live$" "$ENV_WARM"
+    grep -q "^__GL_SHADER_DISK_CACHE_READ_ONLY_APP_NAME=sr_testgame$" "$ENV_WARM"
 
     # Replay the SAME pipelines through the REAL 'shader-rewarm run' wrapper
     # (verifies both APP_NAME=sr_testgame_live and READ_ONLY_APP_NAME=sr_testgame!)

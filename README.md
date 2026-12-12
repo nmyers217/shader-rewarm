@@ -16,7 +16,8 @@ When you update your NVIDIA or AMD/Intel graphics driver, Linux throws away your
 
 ## ✨ What it does
 
-- 🎥 **Learns your shaders while you play:** Wrap a game's launch command once and forget about it. New shaders are saved automatically as you explore new zones, without duplicating ones it already knows.
+- 🎥 **Learns your shaders while you play:** Wrap a game's launch command once and forget about it. New shaders are saved automatically as you explore new zones without duplicating ones it already knows — and on your first session before any rewarm, your existing GPU shader cache stays completely intact.
+- 🔒 **Anti-cheat safe (zero injection into live games):** `shader-rewarm run` never injects any custom `.so` or `LD_PRELOAD` into the game process — it only sets Valve's own stock Steam Fossilize variables and standard GPU driver cache env vars, then calls `execvp()` and exits immediately. Our tiny `13 KB` filter layer is loaded *only* into Valve's offline `fossilize_replay` tool when you run `shader-rewarm rewarm`.
 - 🚀 **Rebuilds caches offline after driver updates:** Instead of stuttering in-game on one thread at a time, `shader-rewarm rewarm --all` compiles all your recorded shaders at once across all your CPU cores.
 - 🎯 **Actually works on NVIDIA (including modern DX12 / `vkd3d-proton 3.2`):** Automatically works around three silent NVIDIA + `fossilize_replay` pitfalls that cause manual scripts to get a 0% cache hit or trigger GPU faults (`Xid 109` / `Xid 31`) in-game — verified at a **100% live in-game cache hit rate** with zero GPU errors.
 - 🛡️ **Handles broken shaders gracefully:** If a game has a buggy shader that would normally crash offline compilation, `shader-rewarm` automatically skips and blacklists just that shader and finishes the rest.
