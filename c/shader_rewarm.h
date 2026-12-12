@@ -6,7 +6,7 @@
 #include <stdint.h>
 #include <stdio.h>
 
-#define SR_VERSION       "0.1.2"
+#define SR_VERSION       "0.1.3"
 #define SR_MAX_PATH      1024
 #define SR_MAX_ID        128
 #define SR_MAX_NAME      256
@@ -52,6 +52,10 @@ typedef struct {
     bool            prewarm_present;
     uint64_t        prewarm_bytes;
     bool            foz_newer_than_rewarm;
+    size_t          foz_hash_groups;
+    size_t          foz_stale_files;
+    uint64_t        foz_stale_bytes;
+    char            foz_active_hash[24];
 } sr_game_status_t;
 
 typedef struct {
@@ -75,6 +79,8 @@ typedef struct {
     uint64_t compute_pipelines;
     uint64_t raytracing_pipelines;
     uint64_t prewarm_bytes;
+    size_t   cleaned_live_files;
+    uint64_t cleaned_live_bytes;
     uint64_t pruned_bytes;
     size_t   pruned_dirs;
     char     driver_hash[64];
@@ -85,8 +91,11 @@ typedef struct {
 typedef struct {
     size_t   removed_dirs;
     uint64_t reclaimed_bytes;
+    size_t   removed_foz_files;
+    uint64_t reclaimed_foz_bytes;
     bool     dry_run;
     char     kept_hash[64];
+    char     kept_foz_hash[24];
 } sr_prune_result_t;
 
 /* util.c */
@@ -131,6 +140,7 @@ void   sr_inspect_nvidia_cache(const char *cache_dir, const char *id,
                                sr_game_status_t *out);
 void   sr_compute_status(const char *id, const sr_gpu_t *gpu, sr_game_status_t *out);
 bool   sr_prune_game_cache(const char *id, const sr_gpu_t *gpu, bool dry_run, sr_prune_result_t *res);
+bool   sr_prune_stale_foz(const char *id, bool dry_run, sr_prune_result_t *res);
 
 /* replay.c */
 bool sr_rewarm_game(const char *id, const sr_gpu_t *gpu, const char *replay_bin,

@@ -341,6 +341,54 @@ static void clean_temp_shard0(const char *cache_dir, const char *app_name) {
     closedir(d);
 }
 
+/* Remove <app_name>_live<digits*>.{bin,toc} inside gpu_dir after rotating
+ * <app_name>.{bin,toc}. NVIDIA live shards compress shaders using the zstd
+ * _NVDICT_ borrowed from the read-only <app_name>.bin without embedding their
+ * own dictionary; once rewarm replaces <app_name>.bin with a fresh _NVDICT_,
+ * pre-existing live shards are orphaned and unreadable. */
+static void clean_nvidia_live_shards(const char *gpu_dir, const char *app_name,
+                                     size_t *removed_out, uint64_t *bytes_out) {
+    if (removed_out) *removed_out = 0;
+    if (bytes_out)   *bytes_out = 0;
+
+    char prefix[SR_MAX_ID + 16];
+    int pn = snprintf(prefix, sizeof(prefix), "%s_live", app_name);
+    if (pn <= 0 || (size_t)pn >= sizeof(prefix))
+        return;
+    size_t plen = (size_t)pn;
+
+    DIR *d = opendir(gpu_dir);
+    if (!d)
+        return;
+
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        const char *name = de->d_name;
+        if (strncmp(name, prefix, plen) != 0)
+            continue;
+        const char *rest = name + plen;
+        while (*rest && isdigit((unsigned char)*rest))
+            rest++;
+        if (strcmp(rest, ".bin") != 0 && strcmp(rest, ".toc") != 0)
+            continue;
+
+        char full[SR_MAX_PATH];
+        int fn = snprintf(full, sizeof(full), "%s/%s", gpu_dir, name);
+        if (fn <= 0 || (size_t)fn >= sizeof(full))
+            continue;
+
+        struct stat st;
+        if (lstat(full, &st) != 0 || !S_ISREG(st.st_mode))
+            continue;
+
+        if (unlink(full) == 0) {
+            if (removed_out) (*removed_out)++;
+            if (bytes_out && st.st_size > 0) *bytes_out += (uint64_t)st.st_size;
+        }
+    }
+    closedir(d);
+}
+
 /* Locate NVIDIA's newly written <app_name>0.{bin,toc} inside
  * <cache_dir>/GLCache/<driver_hash>/<gpu_hash>/ and atomically rename() it
  * to <app_name>.{bin,toc} so __GL_SHADER_DISK_CACHE_READ_ONLY_APP_NAME=<app_name>
@@ -357,6 +405,7 @@ static bool finalize_nvidia_prewarm(const char *cache_dir, const char *app_name,
     char best_src_toc[SR_MAX_PATH] = "";
     char best_dst_bin[SR_MAX_PATH] = "";
     char best_dst_toc[SR_MAX_PATH] = "";
+    char best_gpu_dir[SR_MAX_PATH] = "";
     char best_drv[64] = "";
     char best_gpu[64] = "";
     time_t best_mtime = 0;
@@ -404,6 +453,7 @@ static bool finalize_nvidia_prewarm(const char *cache_dir, const char *app_name,
                     snprintf(best_src_toc, sizeof(best_src_toc), "%s", s_toc);
                     snprintf(best_dst_bin, sizeof(best_dst_bin), "%s", d_bin);
                     snprintf(best_dst_toc, sizeof(best_dst_toc), "%s", d_toc);
+                    snprintf(best_gpu_dir, sizeof(best_gpu_dir), "%s", gpu_dir);
                     snprintf(best_drv, sizeof(best_drv), "%s", de->d_name);
                     snprintf(best_gpu, sizeof(best_gpu), "%s", gde->d_name);
                     best_needs_rename = true;
@@ -417,6 +467,7 @@ static bool finalize_nvidia_prewarm(const char *cache_dir, const char *app_name,
                     best_bytes = (uint64_t)bst.st_size + (uint64_t)tst.st_size;
                     snprintf(best_dst_bin, sizeof(best_dst_bin), "%s", d_bin);
                     snprintf(best_dst_toc, sizeof(best_dst_toc), "%s", d_toc);
+                    snprintf(best_gpu_dir, sizeof(best_gpu_dir), "%s", gpu_dir);
                     snprintf(best_drv, sizeof(best_drv), "%s", de->d_name);
                     snprintf(best_gpu, sizeof(best_gpu), "%s", gde->d_name);
                     best_needs_rename = false;
@@ -436,6 +487,9 @@ static bool finalize_nvidia_prewarm(const char *cache_dir, const char *app_name,
         if (rename(best_src_toc, best_dst_toc) != 0)
             return false;
     }
+
+    clean_nvidia_live_shards(best_gpu_dir, app_name,
+                             &res->cleaned_live_files, &res->cleaned_live_bytes);
 
     snprintf(res->driver_hash, sizeof(res->driver_hash), "%s", best_drv);
     snprintf(res->gpu_hash, sizeof(res->gpu_hash), "%s", best_gpu);

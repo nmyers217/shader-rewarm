@@ -23,8 +23,9 @@ static void print_usage(void) {
         "      Show live GPU driver, per-game shader warmth (warm/stale/unwarmed/no_foz),\n"
         "      archive sizes, and reclaimable old-driver cache.\n"
         "\n"
-        "  shader-rewarm prune [<id> | --all] [--dry-run] [--json]\n"
-        "      Remove dead old-driver NVIDIA GLCache directories while preserving the active driver.\n"
+        "  shader-rewarm prune [<id> | --all] [--stale-foz] [--dry-run] [--json]\n"
+        "      Remove dead old-driver NVIDIA GLCache directories (and with --stale-foz,\n"
+        "      older Fossilize .foz hash groups from changed renderer/VKD3D settings).\n"
         "\n"
         "  shader-rewarm list [--json]\n"
         "      List all tracked games.\n"
@@ -56,6 +57,10 @@ static void print_game_status_json(FILE *f, const sr_game_status_t *gs) {
     fprintf(f, "      \"foz_bytes\": %llu,\n", (unsigned long long)gs->foz_bytes);
     fprintf(f, "      \"foz_newest_mtime\": %llu,\n", (unsigned long long)gs->foz_newest_mtime);
     fprintf(f, "      \"foz_newer_than_rewarm\": %s,\n", gs->foz_newer_than_rewarm ? "true" : "false");
+    fprintf(f, "      \"foz_hash_groups\": %zu,\n", gs->foz_hash_groups);
+    fprintf(f, "      \"foz_stale_files\": %zu,\n", gs->foz_stale_files);
+    fprintf(f, "      \"foz_stale_bytes\": %llu,\n", (unsigned long long)gs->foz_stale_bytes);
+    fputs("      \"foz_active_hash\": ", f); sr_json_str(f, gs->foz_active_hash); fputs(",\n", f);
     fprintf(f, "      \"prewarm_present\": %s,\n", gs->prewarm_present ? "true" : "false");
     fprintf(f, "      \"prewarm_bytes\": %llu,\n", (unsigned long long)gs->prewarm_bytes);
     fprintf(f, "      \"active_cache_bytes\": %llu,\n", (unsigned long long)gs->active_cache_bytes);
@@ -315,6 +320,17 @@ static int cmd_status(int argc, char **argv) {
                foz_s, cache_s, dead_s,
                statuses[i].state.name[0] ? statuses[i].state.name : statuses[i].state.id);
     }
+    for (size_t i = 0; i < count; i++) {
+        if (statuses[i].foz_hash_groups > 1 && statuses[i].foz_stale_files > 0) {
+            char stale_s[24];
+            fmt_bytes(statuses[i].foz_stale_bytes, stale_s, sizeof(stale_s));
+            printf("\nNote: %s has %zu Fossilize archive hash groups (%zu file(s) / %s in older group(s); active %s).\n"
+                   "      Preview cleanup with: shader-rewarm prune %s --stale-foz --dry-run\n",
+                   statuses[i].state.id, statuses[i].foz_hash_groups,
+                   statuses[i].foz_stale_files, stale_s, statuses[i].foz_active_hash,
+                   statuses[i].state.id);
+        }
+    }
     return 0;
 }
 
@@ -362,6 +378,7 @@ static int cmd_prune(int argc, char **argv) {
     const char *target_id = NULL;
     bool all = false;
     bool dry_run = false;
+    bool stale_foz = false;
     bool json = false;
 
     for (int i = 1; i < argc; i++) {
@@ -369,6 +386,8 @@ static int cmd_prune(int argc, char **argv) {
             all = true;
         else if (strcmp(argv[i], "--dry-run") == 0)
             dry_run = true;
+        else if (strcmp(argv[i], "--stale-foz") == 0)
+            stale_foz = true;
         else if (strcmp(argv[i], "--json") == 0)
             json = true;
         else if (argv[i][0] != '-' && !target_id)
@@ -403,26 +422,40 @@ static int cmd_prune(int argc, char **argv) {
     sr_prune_result_t results[SR_MAX_GAMES];
     uint64_t total_bytes = 0;
     size_t total_dirs = 0;
+    uint64_t total_foz_bytes = 0;
+    size_t total_foz_files = 0;
     bool all_ok = true;
 
     for (size_t i = 0; i < count; i++) {
         if (!sr_prune_game_cache(ids[i], &gpu, dry_run, &results[i]))
             all_ok = false;
+        if (stale_foz) {
+            if (!sr_prune_stale_foz(ids[i], dry_run, &results[i]))
+                all_ok = false;
+        }
         total_bytes += results[i].reclaimed_bytes;
         total_dirs += results[i].removed_dirs;
+        total_foz_bytes += results[i].reclaimed_foz_bytes;
+        total_foz_files += results[i].removed_foz_files;
     }
 
     if (json) {
         fputs("{\n", stdout);
         fprintf(stdout, "  \"dry_run\": %s,\n", dry_run ? "true" : "false");
+        fprintf(stdout, "  \"stale_foz\": %s,\n", stale_foz ? "true" : "false");
         fprintf(stdout, "  \"removed_dirs\": %zu,\n", total_dirs);
         fprintf(stdout, "  \"reclaimed_bytes\": %llu,\n", (unsigned long long)total_bytes);
+        fprintf(stdout, "  \"removed_foz_files\": %zu,\n", total_foz_files);
+        fprintf(stdout, "  \"reclaimed_foz_bytes\": %llu,\n", (unsigned long long)total_foz_bytes);
         fputs("  \"games\": [\n", stdout);
         for (size_t i = 0; i < count; i++) {
             fputs("    { \"id\": ", stdout); sr_json_str(stdout, ids[i]);
             fprintf(stdout, ", \"removed_dirs\": %zu, \"reclaimed_bytes\": %llu, \"kept_hash\": ",
                     results[i].removed_dirs, (unsigned long long)results[i].reclaimed_bytes);
             sr_json_str(stdout, results[i].kept_hash);
+            fprintf(stdout, ", \"removed_foz_files\": %zu, \"reclaimed_foz_bytes\": %llu, \"kept_foz_hash\": ",
+                    results[i].removed_foz_files, (unsigned long long)results[i].reclaimed_foz_bytes);
+            sr_json_str(stdout, results[i].kept_foz_hash);
             fputs(i + 1 < count ? " },\n" : " }\n", stdout);
         }
         fputs("  ]\n", stdout);
@@ -433,11 +466,20 @@ static int cmd_prune(int argc, char **argv) {
     for (size_t i = 0; i < count; i++) {
         char sz[24];
         fmt_bytes(results[i].reclaimed_bytes, sz, sizeof(sz));
-        printf("%s: %s %zu old-driver dir(s) (%s), kept %s\n",
+        printf("%s: %s %zu old-driver dir(s) (%s), kept %s",
                ids[i],
                dry_run ? "would prune" : "pruned",
                results[i].removed_dirs, sz,
                results[i].kept_hash[0] ? results[i].kept_hash : "-");
+        if (stale_foz) {
+            char fsz[24];
+            fmt_bytes(results[i].reclaimed_foz_bytes, fsz, sizeof(fsz));
+            printf("; %s %zu stale .foz file(s) (%s), kept %s",
+                   dry_run ? "would prune" : "pruned",
+                   results[i].removed_foz_files, fsz,
+                   results[i].kept_foz_hash[0] ? results[i].kept_foz_hash : "-");
+        }
+        putchar('\n');
     }
     return all_ok ? 0 : 1;
 }
@@ -526,10 +568,19 @@ static int cmd_rewarm(int argc, char **argv) {
             continue;
         }
 
-        if (!opts.quiet)
+        if (!opts.quiet) {
+            if (st.foz_hash_groups > 1 && st.foz_stale_files > 0) {
+                char stale_s[24];
+                fmt_bytes(st.foz_stale_bytes, stale_s, sizeof(stale_s));
+                fprintf(stderr,
+                        "shader-rewarm: note: %s has %zu .foz hash groups (%zu file(s) / %s in older group(s); "
+                        "run 'shader-rewarm prune %s --stale-foz --dry-run' if you changed renderer/VKD3D settings)\n",
+                        ids[i], st.foz_hash_groups, st.foz_stale_files, stale_s, ids[i]);
+            }
             fprintf(stderr, "shader-rewarm: rewarming %s (%s) on %s %s...\n",
                     ids[i], st.state.name[0] ? st.state.name : ids[i],
                     gpu.vendor, gpu.driver_version);
+        }
 
         if (!sr_rewarm_game(ids[i], &gpu, replay_bin, &opts, &results[i]))
             overall_ok = false;
@@ -554,6 +605,8 @@ static int cmd_rewarm(int argc, char **argv) {
             fprintf(stdout, "      \"compute_pipelines\": %llu,\n", (unsigned long long)r->compute_pipelines);
             fprintf(stdout, "      \"raytracing_pipelines\": %llu,\n", (unsigned long long)r->raytracing_pipelines);
             fprintf(stdout, "      \"prewarm_bytes\": %llu,\n", (unsigned long long)r->prewarm_bytes);
+            fprintf(stdout, "      \"cleaned_live_files\": %zu,\n", r->cleaned_live_files);
+            fprintf(stdout, "      \"cleaned_live_bytes\": %llu,\n", (unsigned long long)r->cleaned_live_bytes);
             fputs("      \"driver_hash\": ", stdout); sr_json_str(stdout, r->driver_hash); fputs(",\n", stdout);
             fputs("      \"gpu_hash\": ", stdout); sr_json_str(stdout, r->gpu_hash); fputs(",\n", stdout);
             fprintf(stdout, "      \"pruned_dirs\": %zu,\n", r->pruned_dirs);
@@ -582,6 +635,11 @@ static int cmd_rewarm(int argc, char **argv) {
                    (double)r->duration_ms / 1000.0,
                    pw_s,
                    r->used_blacklist_fallback ? " [blacklist fallback]" : "");
+            if (r->cleaned_live_files > 0) {
+                char cl_s[24];
+                fmt_bytes(r->cleaned_live_bytes, cl_s, sizeof(cl_s));
+                printf(" [cleaned %zu orphaned live shard(s), %s]", r->cleaned_live_files, cl_s);
+            }
             if (r->pruned_dirs > 0)
                 printf(" [pruned %zu old dir(s), %s]", r->pruned_dirs, pr_s);
             putchar('\n');

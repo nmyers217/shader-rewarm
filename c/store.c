@@ -1,10 +1,12 @@
 #define _GNU_SOURCE
 #include "shader_rewarm.h"
 
+#include <ctype.h>
 #include <dirent.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 bool sr_game_data_dir(const char *id, char *out, size_t cap) {
     if (!sr_validate_id(id))
@@ -198,6 +200,133 @@ size_t sr_collect_foz_files(const char *game_dir, char paths[][SR_MAX_PATH], siz
     return count;
 }
 
+/* Extract the 16-hex Fossilize device/feature hash from a basename like
+ * "pipelines.e2f8b5e0c75d0b81.1.foz" or "pipelines.e2f8b5e0c75d0b81.foz". */
+static bool extract_foz_hash(const char *path, char hash_out[17]) {
+    const char *base = strrchr(path, '/');
+    base = base ? base + 1 : path;
+    size_t len = strlen(base);
+    if (len < 22 || strcmp(base + len - 4, ".foz") != 0)
+        return false;
+
+    const char *p = base;
+    while ((p = strchr(p, '.')) != NULL) {
+        p++;
+        const char *dot = strchr(p, '.');
+        if (!dot)
+            break;
+        if ((size_t)(dot - p) == 16) {
+            bool hex = true;
+            for (size_t i = 0; i < 16; i++) {
+                if (!isxdigit((unsigned char)p[i])) {
+                    hex = false;
+                    break;
+                }
+            }
+            if (hex) {
+                /* Remainder must be ".foz" or ".<digits>.foz" */
+                const char *after = dot + 1;
+                bool ok = (strcmp(after, "foz") == 0);
+                if (!ok) {
+                    const char *q = after;
+                    while (*q && isdigit((unsigned char)*q))
+                        q++;
+                    if (q > after && strcmp(q, ".foz") == 0)
+                        ok = true;
+                }
+                if (ok) {
+                    for (size_t i = 0; i < 16; i++)
+                        hash_out[i] = (char)tolower((unsigned char)p[i]);
+                    hash_out[16] = '\0';
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+typedef struct {
+    char     hash[17];
+    size_t   files;
+    uint64_t bytes;
+    uint64_t newest_mtime;
+} foz_group_t;
+
+static void analyze_foz_groups(const char *game_dir,
+                               size_t *groups_out, size_t *stale_files_out,
+                               uint64_t *stale_bytes_out, char active_hash_out[24]) {
+    if (groups_out)      *groups_out = 0;
+    if (stale_files_out) *stale_files_out = 0;
+    if (stale_bytes_out) *stale_bytes_out = 0;
+    if (active_hash_out) active_hash_out[0] = '\0';
+
+    char paths[SR_MAX_FOZ][SR_MAX_PATH];
+    size_t count = sr_collect_foz_files(game_dir, paths, SR_MAX_FOZ, NULL, NULL);
+    if (count > SR_MAX_FOZ)
+        count = SR_MAX_FOZ;
+
+    foz_group_t groups[32];
+    size_t ngroups = 0;
+
+    for (size_t i = 0; i < count; i++) {
+        char h[17];
+        if (!extract_foz_hash(paths[i], h))
+            continue;
+        struct stat st;
+        if (lstat(paths[i], &st) != 0 || !S_ISREG(st.st_mode))
+            continue;
+
+        size_t idx = ngroups;
+        for (size_t j = 0; j < ngroups; j++) {
+            if (strcmp(groups[j].hash, h) == 0) {
+                idx = j;
+                break;
+            }
+        }
+        if (idx == ngroups) {
+            if (ngroups >= 32)
+                continue;
+            memset(&groups[idx], 0, sizeof(groups[idx]));
+            memcpy(groups[idx].hash, h, 17);
+            ngroups++;
+        }
+        groups[idx].files++;
+        if (st.st_size > 0)
+            groups[idx].bytes += (uint64_t)st.st_size;
+        if (st.st_mtime > 0 && (uint64_t)st.st_mtime > groups[idx].newest_mtime)
+            groups[idx].newest_mtime = (uint64_t)st.st_mtime;
+    }
+
+    if (ngroups == 0)
+        return;
+
+    size_t best = 0;
+    for (size_t i = 1; i < ngroups; i++) {
+        if (groups[i].newest_mtime > groups[best].newest_mtime ||
+            (groups[i].newest_mtime == groups[best].newest_mtime &&
+             groups[i].bytes > groups[best].bytes)) {
+            best = i;
+        }
+    }
+
+    if (groups_out)
+        *groups_out = ngroups;
+    if (active_hash_out)
+        snprintf(active_hash_out, 24, "%s", groups[best].hash);
+
+    size_t sf = 0;
+    uint64_t sb = 0;
+    for (size_t i = 0; i < ngroups; i++) {
+        if (i == best)
+            continue;
+        sf += groups[i].files;
+        sb += groups[i].bytes;
+    }
+    if (stale_files_out) *stale_files_out = sf;
+    if (stale_bytes_out) *stale_bytes_out = sb;
+}
+
 typedef struct {
     char     hash[64];
     char     full_path[SR_MAX_PATH];
@@ -327,6 +456,8 @@ void sr_compute_status(const char *id, const sr_gpu_t *gpu, sr_game_status_t *ou
     char game_dir[SR_MAX_PATH];
     if (sr_game_data_dir(id, game_dir, sizeof(game_dir))) {
         out->foz_count = sr_collect_foz_files(game_dir, NULL, 0, &out->foz_bytes, &out->foz_newest_mtime);
+        analyze_foz_groups(game_dir, &out->foz_hash_groups, &out->foz_stale_files,
+                           &out->foz_stale_bytes, out->foz_active_hash);
     }
 
     if (gpu->is_nvidia) {
@@ -390,6 +521,57 @@ bool sr_prune_game_cache(const char *id, const sr_gpu_t *gpu, bool dry_run, sr_p
         }
         res->removed_dirs++;
         res->reclaimed_bytes += hashes[i].bytes;
+    }
+    return ok;
+}
+
+bool sr_prune_stale_foz(const char *id, bool dry_run, sr_prune_result_t *res) {
+    if (!res)
+        return false;
+    res->removed_foz_files = 0;
+    res->reclaimed_foz_bytes = 0;
+    res->kept_foz_hash[0] = '\0';
+
+    char game_dir[SR_MAX_PATH];
+    if (!sr_game_data_dir(id, game_dir, sizeof(game_dir)))
+        return false;
+
+    size_t groups = 0, stale_files = 0;
+    uint64_t stale_bytes = 0;
+    char active_hash[24] = "";
+    analyze_foz_groups(game_dir, &groups, &stale_files, &stale_bytes, active_hash);
+    snprintf(res->kept_foz_hash, sizeof(res->kept_foz_hash), "%s", active_hash);
+    if (groups <= 1 || !active_hash[0])
+        return true;
+
+    char paths[SR_MAX_FOZ][SR_MAX_PATH];
+    size_t count = sr_collect_foz_files(game_dir, paths, SR_MAX_FOZ, NULL, NULL);
+    if (count > SR_MAX_FOZ)
+        count = SR_MAX_FOZ;
+
+    size_t gd_len = strlen(game_dir);
+    bool ok = true;
+    for (size_t i = 0; i < count; i++) {
+        if (strncmp(paths[i], game_dir, gd_len) != 0 || paths[i][gd_len] != '/')
+            continue;
+        char h[17];
+        if (!extract_foz_hash(paths[i], h))
+            continue;
+        if (strcmp(h, active_hash) == 0)
+            continue;
+
+        struct stat st;
+        if (lstat(paths[i], &st) != 0 || !S_ISREG(st.st_mode))
+            continue;
+        if (!dry_run) {
+            if (unlink(paths[i]) != 0) {
+                ok = false;
+                continue;
+            }
+        }
+        res->removed_foz_files++;
+        if (st.st_size > 0)
+            res->reclaimed_foz_bytes += (uint64_t)st.st_size;
     }
     return ok;
 }

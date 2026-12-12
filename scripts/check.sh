@@ -184,18 +184,67 @@ assert d["dry_run"] is True and d["removed_dirs"] == 1 and d["reclaimed_bytes"] 
 PY
     test -d "$DEAD_DIR"
 
+    # Add synthetic extra orphaned live shard + unrelated file to verify surgical _NVDICT_ cleanup
+    dd if=/dev/zero of="$PW_DIR/sr_testgame_live3.bin" bs=1024 count=64 status=none
+    dd if=/dev/zero of="$PW_DIR/sr_testgame_live3.toc" bs=1024 count=4 status=none
+    echo "keep" > "$PW_DIR/unrelated.bin"
+
     REWARM2_JSON="$("$BIN" rewarm testgame --threads 8 --graphics-range 0 200 --prune-old --json)"
     python3 - "$REWARM2_JSON" <<'PY'
 import json, sys
 d = json.loads(sys.argv[1])
 r = d["results"][0]
 assert d["ok"] is True and r["ok"] is True and r["pruned_dirs"] == 1, d
+assert r["cleaned_live_files"] >= 4 and r["cleaned_live_bytes"] >= 65536, d
 PY
     test ! -e "$CACHE_CUSTOM/GLCache/00000000000000000000000000000000"
+    test ! -e "$PW_DIR/sr_testgame_live0.bin"
+    test ! -e "$PW_DIR/sr_testgame_live0.toc"
+    test ! -e "$PW_DIR/sr_testgame_live3.bin"
+    test ! -e "$PW_DIR/sr_testgame_live3.toc"
+    test -f "$PW_DIR/unrelated.bin"
     test -f "$PW_DIR/sr_testgame.bin"
-    echo "    Stale detection + --prune-old verified!"
+    echo "    Stale detection, --prune-old, and orphaned _NVDICT_ live-shard cleanup verified!"
 else
     echo "==> 4. Skipping live NVIDIA fossilize_replay test (no sample .foz or non-NVIDIA host)"
 fi
+
+echo "==> 6. Mixed .foz hash group detection & --stale-foz pruning"
+FOZ_DIR="$XDG_DATA_HOME/shader-rewarm/testgame/foz"
+dd if=/dev/zero of="$FOZ_DIR/pipelines.aaaaaaaaaaaaaaaa.1.foz" bs=1024 count=32 status=none
+dd if=/dev/zero of="$FOZ_DIR/pipelines.bbbbbbbbbbbbbbbb.1.foz" bs=1024 count=48 status=none
+touch -d "2026-01-01 00:00:00" "$FOZ_DIR/pipelines.aaaaaaaaaaaaaaaa.1.foz"
+touch -d "2026-06-01 00:00:00" "$FOZ_DIR/pipelines.bbbbbbbbbbbbbbbb.1.foz"
+
+MIXED_JSON="$("$BIN" status testgame --json)"
+python3 - "$MIXED_JSON" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+g = d["games"][0]
+assert g["foz_hash_groups"] == 2, g
+assert g["foz_stale_files"] == 1, g
+assert g["foz_stale_bytes"] == 32768, g
+assert g["foz_active_hash"] == "bbbbbbbbbbbbbbbb", g
+PY
+
+FOZ_DRY="$("$BIN" prune testgame --stale-foz --dry-run --json)"
+python3 - "$FOZ_DRY" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["dry_run"] is True and d["stale_foz"] is True, d
+assert d["removed_foz_files"] == 1 and d["reclaimed_foz_bytes"] == 32768, d
+assert d["games"][0]["kept_foz_hash"] == "bbbbbbbbbbbbbbbb", d
+PY
+test -f "$FOZ_DIR/pipelines.aaaaaaaaaaaaaaaa.1.foz"
+
+FOZ_PRUNE="$("$BIN" prune testgame --stale-foz --json)"
+python3 - "$FOZ_PRUNE" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["removed_foz_files"] == 1 and d["reclaimed_foz_bytes"] == 32768, d
+PY
+test ! -e "$FOZ_DIR/pipelines.aaaaaaaaaaaaaaaa.1.foz"
+test -f "$FOZ_DIR/pipelines.bbbbbbbbbbbbbbbb.1.foz"
+echo "    Mixed .foz hash detection & --stale-foz pruning verified!"
 
 echo "ALL CHECKS PASSED"
