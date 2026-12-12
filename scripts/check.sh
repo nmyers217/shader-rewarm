@@ -18,6 +18,14 @@ if ldd "$BIN" 2>&1 | grep -qvE "not a dynamic executable|statically linked"; the
 fi
 BIN_SIZE="$(stat -c%s "$BIN")"
 echo "    Binary size: $BIN_SIZE bytes ($((BIN_SIZE / 1024)) KiB)"
+LAYER_SO="$ROOT/c/libVkLayer_sr_filter.so"
+test -f "$LAYER_SO"
+if ldd "$LAYER_SO" 2>&1 | grep -qvE "not a dynamic executable|statically linked"; then
+    echo "FAIL: embedded Vulkan filter layer has dynamic library dependencies!"
+    ldd "$LAYER_SO"
+    exit 1
+fi
+echo "    Embedded filter layer size: $(stat -c%s "$LAYER_SO") bytes (0 .so deps)"
 
 TMP="$(mktemp -d /tmp/shader-rewarm-check.XXXXXX)"
 trap 'rm -rf "$TMP"' EXIT
@@ -107,9 +115,21 @@ PY
     test ! -e "$PW_DIR/sr_testgame0.toc"
     echo "    Cold rewarm: ${COLD_MS} ms -> $(stat -c%s "$PW_DIR/sr_testgame.bin") B prewarm cache"
 
+    # Verify embedded NVIDIA filter layer was materialized and hides VK_NV_push_constant_bank
+    LAYER_DIR="$(find "$XDG_CACHE_HOME/shader-rewarm" -maxdepth 1 -type d -name '.vk-layer-*' | head -n 1)"
+    test -n "$LAYER_DIR"
+    test -f "$LAYER_DIR/libVkLayer_sr_filter.so"
+    test -f "$LAYER_DIR/sr_filter.json"
+    VK_ICD="$("$BIN" status --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["gpu"]["vk_icd"])')"
+    if VK_DRIVER_FILES="$VK_ICD" VK_ADD_LAYER_PATH="$LAYER_DIR" VK_INSTANCE_LAYERS="VK_LAYER_SR_filter" \
+        "$REPLAY_BIN" --graphics-pipeline-range 0 1 "$SAMPLE_FOZ" 2>&1 | grep -q "VK_NV_push_constant_bank"; then
+        echo "FAIL: VK_NV_push_constant_bank was NOT filtered out by embedded Vulkan layer!"
+        exit 1
+    fi
+    echo "    Verified VK_LAYER_SR_filter hides VK_NV_push_constant_bank from fossilize_replay"
+
     # Replay the SAME pipelines through the REAL 'shader-rewarm run' wrapper
     # (verifies both APP_NAME=sr_testgame_live and READ_ONLY_APP_NAME=sr_testgame!)
-    VK_ICD="$("$BIN" status --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["gpu"]["vk_icd"])')"
     W0="$(date +%s%3N)"
     VK_DRIVER_FILES="$VK_ICD" \
     "$BIN" run testgame --cache "$CACHE_CUSTOM" -- \

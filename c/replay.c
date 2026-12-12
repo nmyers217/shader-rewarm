@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "shader_rewarm.h"
+#include "vk_filter_blob.h"
 
 #include <ctype.h>
 #include <dirent.h>
@@ -11,6 +12,112 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+
+#define SR_DEFAULT_NVIDIA_DENY_EXTS "VK_NV_push_constant_bank"
+
+/* Materialize the embedded zero-dependency Vulkan extension filter layer
+ * (used ONLY during offline fossilize_replay on NVIDIA) into
+ * ${XDG_CACHE_HOME:-~/.cache}/shader-rewarm/.vk-layer-<version>/. */
+static bool ensure_nvidia_filter_layer(char *layer_dir, size_t cap) {
+    layer_dir[0] = '\0';
+    const char *override = getenv("SHADER_REWARM_DENY_EXTS");
+    if (override && (strcmp(override, "none") == 0 || strcmp(override, "0") == 0))
+        return false;
+
+    char cache_root[SR_MAX_PATH];
+    if (!sr_cache_root(cache_root, sizeof(cache_root)))
+        return false;
+
+    int n = snprintf(layer_dir, cap, "%s/.vk-layer-%s", cache_root, SR_VERSION);
+    if (n <= 0 || (size_t)n >= cap) {
+        layer_dir[0] = '\0';
+        return false;
+    }
+    if (!sr_mkdir_p(layer_dir)) {
+        layer_dir[0] = '\0';
+        return false;
+    }
+
+    char so_path[SR_MAX_PATH], json_path[SR_MAX_PATH];
+    int sn = snprintf(so_path, sizeof(so_path), "%s/libVkLayer_sr_filter.so", layer_dir);
+    int jn = snprintf(json_path, sizeof(json_path), "%s/sr_filter.json", layer_dir);
+    if (sn <= 0 || (size_t)sn >= sizeof(so_path) || jn <= 0 || (size_t)jn >= sizeof(json_path)) {
+        layer_dir[0] = '\0';
+        return false;
+    }
+
+    struct stat st;
+    if (lstat(so_path, &st) != 0 || !S_ISREG(st.st_mode) ||
+        (size_t)st.st_size != sr_vk_filter_so_len) {
+        if (!sr_write_file_atomic(so_path, (const char *)sr_vk_filter_so, sr_vk_filter_so_len)) {
+            layer_dir[0] = '\0';
+            return false;
+        }
+        (void)chmod(so_path, 0755);
+    }
+
+    char *jbuf = NULL;
+    size_t jsz = 0;
+    FILE *mem = open_memstream(&jbuf, &jsz);
+    if (!mem) {
+        layer_dir[0] = '\0';
+        return false;
+    }
+    fputs("{\n"
+          "  \"file_format_version\": \"1.0.0\",\n"
+          "  \"layer\": {\n"
+          "    \"name\": \"VK_LAYER_SR_filter\",\n"
+          "    \"type\": \"GLOBAL\",\n"
+          "    \"library_path\": ", mem);
+    sr_json_str(mem, so_path);
+    fputs(",\n"
+          "    \"api_version\": \"1.4.0\",\n"
+          "    \"implementation_version\": \"1\",\n"
+          "    \"description\": \"Hide NVIDIA extensions that poison offline fossilize_replay GLCache\",\n"
+          "    \"functions\": {\n"
+          "      \"vkGetInstanceProcAddr\": \"vkGetInstanceProcAddr\"\n"
+          "    }\n"
+          "  }\n"
+          "}\n", mem);
+    fclose(mem);
+
+    bool jok = false;
+    if (jbuf && jsz > 0) {
+        char existing[4096];
+        if (sr_read_file(json_path, existing, sizeof(existing)) &&
+            strlen(existing) == jsz && memcmp(existing, jbuf, jsz) == 0) {
+            jok = true;
+        } else {
+            jok = sr_write_file_atomic(json_path, jbuf, jsz);
+        }
+    }
+    free(jbuf);
+
+    if (!jok) {
+        layer_dir[0] = '\0';
+        return false;
+    }
+    return true;
+}
+
+static void append_colon_env(const char *key, const char *val) {
+    const char *cur = getenv(key);
+    if (!cur || !cur[0]) {
+        setenv(key, val, 1);
+        return;
+    }
+    if (strstr(cur, val) != NULL)
+        return;
+    size_t clen = strlen(cur), vlen = strlen(val);
+    char *joined = malloc(clen + vlen + 2);
+    if (!joined)
+        return;
+    memcpy(joined, cur, clen);
+    joined[clen] = ':';
+    memcpy(joined + clen + 1, val, vlen + 1);
+    setenv(key, joined, 1);
+    free(joined);
+}
 
 typedef struct {
     int      exit_code;
@@ -40,6 +147,7 @@ static bool run_fossilize_pass(const char *replay_bin,
                                const char *cache_dir,
                                const char *app_name,
                                const char *blacklist_path,
+                               const char *vk_layer_dir,
                                bool master_blacklist_pass,
                                const sr_replay_opts_t *opts,
                                char foz_paths[][SR_MAX_PATH],
@@ -121,6 +229,13 @@ static bool run_fossilize_pass(const char *replay_bin,
         }
 
         if (gpu->is_nvidia) {
+            if (vk_layer_dir && vk_layer_dir[0]) {
+                const char *deny = getenv("SHADER_REWARM_DENY_EXTS");
+                append_colon_env("VK_ADD_LAYER_PATH", vk_layer_dir);
+                append_colon_env("VK_INSTANCE_LAYERS", "VK_LAYER_SR_filter");
+                setenv("SR_DENY_EXTS",
+                       (deny && deny[0]) ? deny : SR_DEFAULT_NVIDIA_DENY_EXTS, 1);
+            }
             unsetenv("__GL_SHADER_DISK_CACHE_READ_ONLY_APP_NAME");
             if (master_blacklist_pass) {
                 setenv("__GL_SHADER_DISK_CACHE", "0", 1);
@@ -366,12 +481,15 @@ bool sr_rewarm_game(const char *id, const sr_gpu_t *gpu, const char *replay_bin,
     uint64_t t0 = sr_monotonic_ms();
     time_t wall_start = time(NULL);
 
-    if (gpu->is_nvidia)
+    char vk_layer_dir[SR_MAX_PATH] = "";
+    if (gpu->is_nvidia) {
+        (void)ensure_nvidia_filter_layer(vk_layer_dir, sizeof(vk_layer_dir));
         clean_temp_shard0(st.cache_dir, app_name);
+    }
 
     run_pass_res_t pass;
     bool ok = run_fossilize_pass(replay_bin, gpu, st.cache_dir, app_name, blacklist_path,
-                                 false, opts, foz_paths, foz_count, &pass);
+                                 vk_layer_dir, false, opts, foz_paths, foz_count, &pass);
 
     if (!ok) {
         /* Automatic faulty SPIR-V isolation via --master-process, then clean single-process rewarm */
@@ -384,11 +502,11 @@ bool sr_rewarm_game(const char *id, const sr_gpu_t *gpu, const char *replay_bin,
 
         run_pass_res_t bl_pass;
         (void)run_fossilize_pass(replay_bin, gpu, st.cache_dir, app_name, blacklist_path,
-                                 true, opts, foz_paths, foz_count, &bl_pass);
+                                 vk_layer_dir, true, opts, foz_paths, foz_count, &bl_pass);
 
         wall_start = time(NULL);
         ok = run_fossilize_pass(replay_bin, gpu, st.cache_dir, app_name, blacklist_path,
-                                false, opts, foz_paths, foz_count, &pass);
+                                vk_layer_dir, false, opts, foz_paths, foz_count, &pass);
         res->used_blacklist_fallback = true;
     }
 

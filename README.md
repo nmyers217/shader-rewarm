@@ -10,7 +10,7 @@ When you update your NVIDIA or AMD/Intel graphics driver, Linux throws away your
 2. **Update your GPU driver** whenever you want.
 3. **Run one command** before playing — it uses every CPU core to rebuild your shader cache offline in under a minute, so your game feels smooth from frame one.
 
-> ⚡ **Tiny, standalone, zero bloat:** A single **`113 KB`** binary with zero dependencies, **`3 ms`** startup time (nothing stays running in the background), and works on any Linux distro with **NVIDIA, AMD, or Intel** GPUs.
+> ⚡ **Tiny, standalone, zero bloat:** A single **`129 KB`** binary with zero dependencies, **`2 ms`** startup time (nothing stays running in the background), and works on any Linux distro with **NVIDIA, AMD, or Intel** GPUs.
 
 ---
 
@@ -18,7 +18,7 @@ When you update your NVIDIA or AMD/Intel graphics driver, Linux throws away your
 
 - 🎥 **Learns your shaders while you play:** Wrap a game's launch command once and forget about it. New shaders are saved automatically as you explore new zones, without duplicating ones it already knows.
 - 🚀 **Rebuilds caches offline after driver updates:** Instead of stuttering in-game on one thread at a time, `shader-rewarm rewarm --all` compiles all your recorded shaders at once across all your CPU cores.
-- 🎯 **Actually works on NVIDIA:** Works around a well-known NVIDIA shader cache quirk that causes manual scripts to silently miss the cache and recompile everything anyway — verified at a **100% cache hit rate**.
+- 🎯 **Actually works on NVIDIA (including modern DX12 / `vkd3d-proton 3.2`):** Automatically works around three silent NVIDIA + `fossilize_replay` pitfalls that cause manual scripts to get a 0% cache hit or trigger GPU faults (`Xid 109` / `Xid 31`) in-game — verified at a **100% live in-game cache hit rate** with zero GPU errors.
 - 🛡️ **Handles broken shaders gracefully:** If a game has a buggy shader that would normally crash offline compilation, `shader-rewarm` automatically skips and blacklists just that shader and finishes the rest.
 - 🧹 **Cleans up dead old-driver caches:** NVIDIA creates a brand-new cache folder after every driver update and abandons the old one forever. One flag (`--prune-old`) safely deletes old driver caches and gives you your disk space back.
 
@@ -30,10 +30,10 @@ Measured on Linux with an **NVIDIA RTX 5060 Laptop GPU** (16 CPU threads):
 
 | Test | Without `shader-rewarm` | With `shader-rewarm` |
 | :--- | :---: | :---: |
-| **Path of Exile 2 (5,220 shaders)** | Stutters through maps after driver updates | **45s offline compile** → **100% cache hit** in-game |
-| **200-shader warm vs. cold load** | `1.11s` (and `1.20s` / `0%` hit with naive scripts) | **`0.41s`** (`2.7×` faster, **100% cache hit**) |
+| **Path of Exile 2 DX12 (`2,235` pipelines / `3,425` shaders)** | Stutters after driver updates (and naive `fossilize_replay` causes `Xid 31`/`109`) | **`18.5s` offline compile** → **100% live hit (`0` recompiled overlap, `0` Xids)** |
+| **200-shader warm vs. cold load** | `1.11s` (and `1.20s` / `0%` hit with naive scripts) | **`0.38s`** (`2.9×` faster, **`32 B`** delta = **100% cache hit**) |
 | **Abandoned old NVIDIA caches** | Sits on disk forever | **957 MB freed** in one command |
-| **Tool size & game launch delay** | — | **`113 KB`** single binary · **`3 ms`** launch overhead |
+| **Tool size & game launch delay** | — | **`129 KB`** single binary · **`2 ms`** launch overhead |
 
 ---
 
@@ -122,18 +122,23 @@ shader-rewarm list [--json]                                          # List trac
 For anyone curious about how it works (or why a dedicated tool was needed instead of a 5-line shell script):
 
 - **How shaders are captured & replayed:** Uses Valve's Fossilize Vulkan layer (`libVkLayer_steam_fossilize.so`) to record pipelines into `.foz` files under `~/.local/share/shader-rewarm/<id>/foz/` (mounted read-write inside Steam's `pressure-vessel` sandbox), and Valve's `fossilize_replay` to recompile them offline.
-- **Why naive NVIDIA scripts get a 0% cache hit:** Two silent NVIDIA driver quirks trip up manual setups: (1) single-process `fossilize_replay` with `__GL_SHADER_DISK_CACHE_APP_NAME=foo` writes `foo0.bin` and `foo0.toc` (with a trailing `0`), so `READ_ONLY_APP_NAME=foo` looks for `foo.bin` and misses 100% of the time; and (2) NVIDIA completely ignores `__GL_SHADER_DISK_CACHE_READ_ONLY_APP_NAME` unless `__GL_SHADER_DISK_CACHE_APP_NAME` is *also* explicitly set on the game process. `shader-rewarm` handles both automatically — compiling single-process into one unified cache (falling back to `--master-process --on-disk-validation-blacklist` with disk caching off only if a faulty SPIR-V crashes replay), atomically renaming `sr_<id>0.{bin,toc}` → `sr_<id>.{bin,toc}`, and setting both `APP_NAME=sr_<id>_live` and `READ_ONLY_APP_NAME=sr_<id>` at launch.
+- **Why naive NVIDIA scripts fail (0% hit or `Xid 31` / `Xid 109` GPU faults):** Three silent NVIDIA + `fossilize_replay` pitfalls trip up manual setups:
+  1. **Trailing `0`-suffix cache miss:** Single-process `fossilize_replay` with `__GL_SHADER_DISK_CACHE_APP_NAME=foo` writes `foo0.bin` and `foo0.toc` (with a trailing `0`), so `READ_ONLY_APP_NAME=foo` looks for `foo.bin` and misses 100% of the time.
+  2. **Ignored `READ_ONLY_APP_NAME`:** NVIDIA completely ignores `__GL_SHADER_DISK_CACHE_READ_ONLY_APP_NAME` unless `__GL_SHADER_DISK_CACHE_APP_NAME` is *also* explicitly set on the game process.
+  3. **`VK_NV_push_constant_bank` GLCache poisoning:** Valve's `fossilize_replay` blindly enables every GPU Vulkan extension — including `VK_NV_push_constant_bank`. On NVIDIA 620.xx drivers, enabling `VK_NV_push_constant_bank` alters compiled compute-shader push-constant bank addressing for `VK_EXT_descriptor_heap` (`vkd3d-proton 3.2`) pipelines *without* changing NVIDIA's GLCache key hash, causing an immediate `GPCCLIENT_GCC` MMU fault (`Xid 109` / `Xid 31` → `DXGI_ERROR_DEVICE_REMOVED`) when the live game executes those cached shaders.
+  `shader-rewarm` handles all three automatically — compiling single-process into one unified cache (falling back to `--master-process --on-disk-validation-blacklist` with disk caching off only if a faulty SPIR-V crashes replay), hiding `VK_NV_push_constant_bank` during offline `rewarm` via an embedded **`13 KB` zero-dependency `-nostdlib` Vulkan instance layer** (never loaded into the live game; overridable via `SHADER_REWARM_DENY_EXTS`), atomically renaming `sr_<id>0.{bin,toc}` → `sr_<id>.{bin,toc}`, and setting both `APP_NAME=sr_<id>_live` and `READ_ONLY_APP_NAME=sr_<id>` at launch.
 - **AMD / Intel (Mesa):** Shares `MESA_SHADER_CACHE_DIR` directly between replay and gameplay and detects Mesa driver updates from the active Vulkan ICD.
 - **Hybrid laptops & Btrfs:** Auto-picks the discrete GPU's Vulkan ICD so replay doesn't run on your iGPU, and marks cache directories NoCoW (`+C`) on Btrfs filesystems to prevent fragmentation.
 - **Self-test:** Run `./scripts/check.sh` to verify static linking, wrapper overhead, live 100% NVIDIA cache hits, stale detection, and old-cache pruning in an isolated temporary directory.
 
 ```text
 c/
-├── main.c    CLI commands, execvp() launch wrapper, human & --json output
-├── gpu.c     dGPU discovery, live NVIDIA/Mesa driver version, Vulkan ICD & fossilize_replay lookup
-├── store.c   state.json, .foz archive scanner, NVIDIA GLCache hash detection & pruning
-├── replay.c  fossilize_replay runner, blacklist fallback, atomic 0-suffix rename
-└── util.c    Btrfs NoCoW (+C), atomic file writes, zero-dependency JSON helpers
+├── main.c             CLI commands, execvp() launch wrapper, human & --json output
+├── gpu.c              dGPU discovery, live NVIDIA/Mesa driver version, Vulkan ICD & fossilize_replay lookup
+├── store.c            state.json, .foz archive scanner, NVIDIA GLCache hash detection & pruning
+├── replay.c           fossilize_replay runner, embedded filter layer setup, blacklist fallback, atomic 0-suffix rename
+├── vk_filter_layer.c  Zero-dependency -nostdlib Vulkan layer (hides VK_NV_push_constant_bank during offline replay only)
+└── util.c             Btrfs NoCoW (+C), atomic file writes, zero-dependency JSON helpers
 ```
 
 ## 📄 License

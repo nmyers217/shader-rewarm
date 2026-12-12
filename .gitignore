@@ -1,4 +1,6 @@
 bin/
 c/*.o
+c/libVkLayer_sr_filter.so
+c/vk_filter_blob.h
 *.tmp
 .DS_Store
