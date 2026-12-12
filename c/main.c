@@ -178,12 +178,18 @@ static int cmd_run(int argc, char **argv) {
     sr_detect_gpu(&gpu);
 
     if (gpu.is_nvidia) {
-        char app_name[SR_MAX_ID];
+        char app_name[SR_MAX_ID], live_name[SR_MAX_ID + 8];
         sr_sanitize_app_name(id, app_name, sizeof(app_name));
+        snprintf(live_name, sizeof(live_name), "%s_live", app_name);
         setenv("__GL_SHADER_DISK_CACHE", "1", 1);
         setenv("__GL_SHADER_DISK_CACHE_PATH", st.cache_dir, 1);
         setenv("__GL_SHADER_DISK_CACHE_SIZE", "10737418240", 1);
         setenv("__GL_SHADER_DISK_CACHE_SKIP_CLEANUP", "1", 1);
+        /* NVIDIA ignores __GL_SHADER_DISK_CACHE_READ_ONLY_APP_NAME unless
+         * __GL_SHADER_DISK_CACHE_APP_NAME is also explicitly set! */
+        const char *cur_app = getenv("__GL_SHADER_DISK_CACHE_APP_NAME");
+        if (!cur_app || !cur_app[0] || strcmp(cur_app, app_name) == 0)
+            setenv("__GL_SHADER_DISK_CACHE_APP_NAME", live_name, 1);
         setenv("__GL_SHADER_DISK_CACHE_READ_ONLY_APP_NAME", app_name, 1);
     } else {
         setenv("MESA_SHADER_CACHE_DISABLE", "false", 1);

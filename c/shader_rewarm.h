@@ -6,7 +6,7 @@
 #include <stdint.h>
 #include <stdio.h>
 
-#define SR_VERSION       "0.1.0"
+#define SR_VERSION       "0.1.1"
 #define SR_MAX_PATH      1024
 #define SR_MAX_ID        128
 #define SR_MAX_NAME      256

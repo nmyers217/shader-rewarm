@@ -53,6 +53,7 @@ GPU_VENDOR="$("$BIN" status --json | python3 -c 'import json,sys; print(json.loa
 if [ "$GPU_VENDOR" = "nvidia" ]; then
     grep -q "^__GL_SHADER_DISK_CACHE=1$" "$ENV_DUMP"
     grep -q "^__GL_SHADER_DISK_CACHE_PATH=$CACHE_CUSTOM$" "$ENV_DUMP"
+    grep -q "^__GL_SHADER_DISK_CACHE_APP_NAME=sr_testgame_live$" "$ENV_DUMP"
     grep -q "^__GL_SHADER_DISK_CACHE_READ_ONLY_APP_NAME=sr_testgame$" "$ENV_DUMP"
 fi
 
@@ -106,23 +107,20 @@ PY
     test ! -e "$PW_DIR/sr_testgame0.toc"
     echo "    Cold rewarm: ${COLD_MS} ms -> $(stat -c%s "$PW_DIR/sr_testgame.bin") B prewarm cache"
 
-    # Now replay the SAME pipelines as a separate game process with READ_ONLY_APP_NAME=sr_testgame
+    # Replay the SAME pipelines through the REAL 'shader-rewarm run' wrapper
+    # (verifies both APP_NAME=sr_testgame_live and READ_ONLY_APP_NAME=sr_testgame!)
     VK_ICD="$("$BIN" status --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["gpu"]["vk_icd"])')"
     W0="$(date +%s%3N)"
     VK_DRIVER_FILES="$VK_ICD" \
-    __GL_SHADER_DISK_CACHE=1 \
-    __GL_SHADER_DISK_CACHE_PATH="$CACHE_CUSTOM" \
-    __GL_SHADER_DISK_CACHE_SIZE=10737418240 \
-    __GL_SHADER_DISK_CACHE_SKIP_CLEANUP=1 \
-    __GL_SHADER_DISK_CACHE_APP_NAME=livegame \
-    __GL_SHADER_DISK_CACHE_READ_ONLY_APP_NAME=sr_testgame \
-    "$REPLAY_BIN" --num-threads 8 --graphics-pipeline-range 0 200 "$SAMPLE_FOZ" >/dev/null 2>&1
+    "$BIN" run testgame --cache "$CACHE_CUSTOM" -- \
+        "$REPLAY_BIN" --num-threads 8 --graphics-pipeline-range 0 200 "$SAMPLE_FOZ" >/dev/null 2>&1
     W1="$(date +%s%3N)"
     WARM_MS=$((W1 - W0))
-    LIVE_DELTA="$(stat -c%s "$PW_DIR/livegame0.bin")"
-    echo "    Warm cache-hit replay: ${WARM_MS} ms, livegame0.bin delta = ${LIVE_DELTA} B"
+    test -f "$PW_DIR/sr_testgame_live0.bin"
+    LIVE_DELTA="$(stat -c%s "$PW_DIR/sr_testgame_live0.bin")"
+    echo "    Warm cache-hit replay via 'shader-rewarm run': ${WARM_MS} ms, sr_testgame_live0.bin delta = ${LIVE_DELTA} B"
     if [ "$LIVE_DELTA" -gt 4096 ]; then
-        echo "FAIL: livegame0.bin grew to ${LIVE_DELTA} B (cache miss!)"
+        echo "FAIL: sr_testgame_live0.bin grew to ${LIVE_DELTA} B (cache miss!)"
         exit 1
     fi
 
