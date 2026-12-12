@@ -1,110 +1,141 @@
-# `shader-rewarm`
+# 🔥 shader-rewarm
 
-**Standalone, distro-agnostic Fossilize Vulkan shader recording & offline pre-compilation CLI for Linux gaming.**
+**Stop playing through shader stutter every time you update your GPU driver on Linux.**
 
-`shader-rewarm` eliminates post-driver-upgrade shader compilation stutter on Linux — especially for titles where Steam disables server-side shader pre-caching (such as Path of Exile 2) as well as non-Steam Lutris, Heroic, and native Vulkan games.
+When you update your NVIDIA or AMD/Intel graphics driver, Linux throws away your game's compiled shader cache. For games where Steam doesn't download pre-compiled shaders for you — like **Path of Exile 2** — or anything you play through Lutris, Heroic, or standalone launchers, your next session turns into an hour of hitching while shaders recompile mid-fight.
 
-Built as a single, completely static `musl` C11 binary (`~115 KiB`, `0` shared library dependencies, `<1 ms` launch wrapper overhead) with zero desktop environment or distro coupling. Works on Arch, CachyOS, Bazzite, SteamOS, Fedora, Ubuntu, NixOS, and across NVIDIA, AMD RADV, and Intel ANV GPUs.
+`shader-rewarm` fixes that automatically using the shader tools Steam already includes on Linux:
 
----
+1. **Play normally once** — it quietly saves a list of every shader your game uses.
+2. **Update your GPU driver** whenever you want.
+3. **Run one command** before playing — it uses every CPU core to rebuild your shader cache offline in under a minute, so your game feels smooth from frame one.
 
-## How It Works
-
-Valve's Linux Steam installation already ships both components needed for Fossilize shader caching:
-
-1. **Recording layer:** `libVkLayer_steam_fossilize.so` (`VK_LAYER_VALVE_steam_fossilize_64`) captures every Vulkan pipeline created by a game into a portable `.foz` archive while you play.
-2. **Offline replayer:** `fossilize_replay` compiles recorded `.foz` archives across all CPU threads into the active GPU driver's shader cache whenever you upgrade your GPU driver.
-
-### Why a dedicated tool is needed on NVIDIA
-
-On NVIDIA Vulkan drivers, single-process `fossilize_replay` writes its cache to `<APP_NAME>0.{bin,toc}` (with a trailing `0` suffix). Setting `__GL_SHADER_DISK_CACHE_READ_ONLY_APP_NAME=<APP_NAME>` without fixing that filename causes a **0% cache hit** (silently recompiling everything in-game), while `--master-process` duplicates shaders across N shard files.
-
-`shader-rewarm` handles this automatically:
-1. Runs single-process multi-threaded `fossilize_replay` into one unified `sr_<id>0.{bin,toc}` archive.
-2. If a faulty SPIR-V module crashes single-process replay, automatically isolates it with `--master-process --on-disk-validation-blacklist blacklist.foz --timeout-seconds 10` (with disk caching disabled so no shards are written), then replays cleanly in single-process mode with the blacklist.
-3. Atomically `rename()`s `sr_<id>0.{bin,toc}` → `sr_<id>.{bin,toc}` inside `<cache_dir>/GLCache/<driver_hash>/<gpu_hash>/` so `__GL_SHADER_DISK_CACHE_READ_ONLY_APP_NAME=sr_<id>` achieves a **100% cache hit** while live game writes stay isolated in the game's own cache file.
-4. Detects stale caches after GPU driver upgrades and safely prunes dead old-driver `GLCache/<old-hash>` directories.
-
-On Mesa (AMD RADV / Intel ANV), `shader-rewarm` shares `MESA_SHADER_CACHE_DIR` directly between replay and gameplay.
+> ⚡ **Tiny, standalone, zero bloat:** A single **`113 KB`** binary with zero dependencies, **`3 ms`** startup time (nothing stays running in the background), and works on any Linux distro with **NVIDIA, AMD, or Intel** GPUs.
 
 ---
 
-## Build & Install
+## ✨ What it does
 
-Requires `musl-gcc` (or pass `CC=gcc` for a dynamic glibc build).
+- 🎥 **Learns your shaders while you play:** Wrap a game's launch command once and forget about it. New shaders are saved automatically as you explore new zones, without duplicating ones it already knows.
+- 🚀 **Rebuilds caches offline after driver updates:** Instead of stuttering in-game on one thread at a time, `shader-rewarm rewarm --all` compiles all your recorded shaders at once across all your CPU cores.
+- 🎯 **Actually works on NVIDIA:** Works around a well-known NVIDIA shader cache quirk that causes manual scripts to silently miss the cache and recompile everything anyway — verified at a **100% cache hit rate**.
+- 🛡️ **Handles broken shaders gracefully:** If a game has a buggy shader that would normally crash offline compilation, `shader-rewarm` automatically skips and blacklists just that shader and finishes the rest.
+- 🧹 **Cleans up dead old-driver caches:** NVIDIA creates a brand-new cache folder after every driver update and abandons the old one forever. One flag (`--prune-old`) safely deletes old driver caches and gives you your disk space back.
 
-```sh
+---
+
+## ⚡ Real results
+
+Measured on Linux with an **NVIDIA RTX 5060 Laptop GPU** (16 CPU threads):
+
+| Test | Without `shader-rewarm` | With `shader-rewarm` |
+| :--- | :---: | :---: |
+| **Path of Exile 2 (5,220 shaders)** | Stutters through maps after driver updates | **45s offline compile** → **100% cache hit** in-game |
+| **200-shader warm vs. cold load** | `1.11s` (and `1.20s` / `0%` hit with naive scripts) | **`0.41s`** (`2.7×` faster, **100% cache hit**) |
+| **Abandoned old NVIDIA caches** | Sits on disk forever | **957 MB freed** in one command |
+| **Tool size & game launch delay** | — | **`113 KB`** single binary · **`3 ms`** launch overhead |
+
+---
+
+## 🚀 Install
+
+### What you need
+- **Steam installed on Linux** (native or Flatpak — `shader-rewarm` uses the Fossilize tools Valve already ships with Steam)
+- **`musl-gcc` + `make`** to build the static binary *(or `gcc` for a standard build)*
+
+```bash
+git clone https://github.com/nmyers217/shader-rewarm.git
+cd shader-rewarm
 make -C c
 install -Dm755 bin/shader-rewarm ~/.local/bin/shader-rewarm
 ```
 
-Verify static ELF & end-to-end cache-hit behavior:
-
-```sh
-./scripts/check.sh
-```
+*(Prefer a standard `gcc` build instead of `musl-gcc`? Run `make -C c CC=gcc CFLAGS='-std=c11 -Os -Wall -Wextra' LDFLAGS='-s'`.)*
 
 ---
 
-## Usage
+## 🎮 How to use it
 
-### 1. Wrap a game's launch command
+### 1. Wrap your game's launch command
 
-**Steam launch options** (example: Path of Exile 2 with a dedicated NVIDIA cache directory):
+**In Steam** (Right-click game → Properties → Launch Options):
 
 ```sh
-shader-rewarm run 2694490 --name "Path of Exile 2" --cache ~/.cache/nvidia/poe2-dx12 -- %command%
+shader-rewarm run 2694490 --name 'Path of Exile 2' -- %command%
 ```
 
-**Any non-Steam / native / Wine command:**
+*(If you already keep a custom shader cache folder, pass `--cache /path/to/cache`. Use single quotes around names with spaces in Steam launch options.)*
+
+**Outside Steam** (Lutris, Heroic, Wine, or native Vulkan games):
 
 ```sh
-shader-rewarm run mygame --name "My Game" -- /path/to/game
+shader-rewarm run mygame --name 'My Game' -- /path/to/game
 ```
 
-`shader-rewarm run` creates directories with Btrfs NoCoW (`+C`) when supported, records metadata to `${XDG_DATA_HOME:-~/.local/share}/shader-rewarm/<id>/state.json`, sets Fossilize + GPU cache environment variables, and immediately `execvp()`s the game (zero lingering wrapper process).
+Launch the game and play normally — your shaders are now being recorded in the background with no noticeable FPS cost.
 
-### 2. Check warmth after a driver update
+### 2. After a GPU driver update, check & rewarm
 
-```sh
+Check which games need a fresh cache:
+
+```bash
 shader-rewarm status
-shader-rewarm status --json
 ```
 
-Statuses:
-- `warm` — prewarmed on the currently running GPU driver
-- `stale` — GPU driver changed since last rewarm (run `shader-rewarm rewarm`)
-- `unwarmed` — `.foz` pipelines recorded, not yet compiled into the active cache
-- `no_foz` — tracked game has no recorded `.foz` archives yet
+```text
+GPU: nvidia (0000:01:00.0)  Driver: 620.85.02
+Replayer: /home/user/.local/share/Steam/ubuntu12_64/fossilize_replay
+Layer:    /home/user/.local/share/vulkan/implicit_layer.d/steamfossilize_x86_64.json
 
-### 3. Rewarm offline after a GPU driver upgrade
+ID             STATUS     DRIVER              FOZ      CACHE    RECLAIM  NAME
+2694490        warm       620.85.02      99.9 MiB   3.73 GiB        0 B  Path of Exile 2
+```
 
-```sh
-shader-rewarm rewarm 2694490 --prune-old
+When a driver update marks a game as `stale`, rebuild everything and delete the dead old-driver cache in one command:
+
+```bash
 shader-rewarm rewarm --all --prune-old
 ```
 
-### 4. Reclaim dead old-driver NVIDIA cache directories
+---
 
-```sh
-shader-rewarm prune --all --dry-run
-shader-rewarm prune --all
+## 💻 Commands
+
+Every command except `run` also accepts `--json` for scripts and tools:
+
+```bash
+shader-rewarm run <id> [--name <name>] [--cache <dir>] -- <cmd...>   # Record shaders & launch game
+shader-rewarm status [<id>] [--json]                                 # See warm / stale games & reclaimable space
+shader-rewarm rewarm [<id> | --all] [--threads N] [--prune-old]      # Pre-compile shaders for the current driver
+shader-rewarm prune [<id> | --all] [--dry-run] [--json]              # Clean up dead old-driver caches
+shader-rewarm list [--json]                                          # List tracked games
 ```
 
----
+### 👁️ Optional Ogrewatch integration
 
-## Storage Layout
-
-- **Archives & state:** `${XDG_DATA_HOME:-~/.local/share}/shader-rewarm/<id>/`
-  - `foz/` — recorded `.foz` pipeline archives (Btrfs `+C` NoCoW)
-  - `blacklist.foz` — auto-isolated faulty SPIR-V modules (created only if needed)
-  - `state.json` — game metadata, cache path, last rewarmed driver version & metrics
-- **Default shader cache:** `${XDG_CACHE_HOME:-~/.cache}/shader-rewarm/<id>/` (overridable per game with `--cache <dir>`)
-
-Both `$XDG_DATA_HOME` and `$XDG_CACHE_HOME` are bind-mounted read-write inside Valve's Steam Linux Runtime (`pressure-vessel`) container.
+`shader-rewarm` works standalone on any Linux desktop. If you also run **[Ogrewatch](https://github.com/nmyers217/ogrewatch)** (`v0.4.0+`) on Omarchy, it automatically watches your shader warmth after driver updates and shows a one-click **`Rewarm`** button right in your bar.
 
 ---
 
-## License
+## 🔧 Under the hood *(technical details)*
 
-MIT — see [LICENSE](LICENSE).
+For anyone curious about how it works (or why a dedicated tool was needed instead of a 5-line shell script):
+
+- **How shaders are captured & replayed:** Uses Valve's Fossilize Vulkan layer (`libVkLayer_steam_fossilize.so`) to record pipelines into `.foz` files under `~/.local/share/shader-rewarm/<id>/foz/` (mounted read-write inside Steam's `pressure-vessel` sandbox), and Valve's `fossilize_replay` to recompile them offline.
+- **Why naive NVIDIA scripts get a 0% cache hit:** Single-process `fossilize_replay` with `__GL_SHADER_DISK_CACHE_APP_NAME=foo` writes `foo0.bin` and `foo0.toc` (with a trailing `0`). Launching a game with `__GL_SHADER_DISK_CACHE_READ_ONLY_APP_NAME=foo` looks for `foo.bin` and silently misses 100% of the time. Running `--master-process` avoids crashes, but duplicates shaders across N worker shards. `shader-rewarm` compiles single-process into one unified cache, falls back to `--master-process --on-disk-validation-blacklist` (with disk caching off) only if a faulty SPIR-V module crashes replay, and atomically renames `sr_<id>0.{bin,toc}` → `sr_<id>.{bin,toc}`.
+- **AMD / Intel (Mesa):** Shares `MESA_SHADER_CACHE_DIR` directly between replay and gameplay and detects Mesa driver updates from the active Vulkan ICD.
+- **Hybrid laptops & Btrfs:** Auto-picks the discrete GPU's Vulkan ICD so replay doesn't run on your iGPU, and marks cache directories NoCoW (`+C`) on Btrfs filesystems to prevent fragmentation.
+- **Self-test:** Run `./scripts/check.sh` to verify static linking, wrapper overhead, live 100% NVIDIA cache hits, stale detection, and old-cache pruning in an isolated temporary directory.
+
+```text
+c/
+├── main.c    CLI commands, execvp() launch wrapper, human & --json output
+├── gpu.c     dGPU discovery, live NVIDIA/Mesa driver version, Vulkan ICD & fossilize_replay lookup
+├── store.c   state.json, .foz archive scanner, NVIDIA GLCache hash detection & pruning
+├── replay.c  fossilize_replay runner, blacklist fallback, atomic 0-suffix rename
+└── util.c    Btrfs NoCoW (+C), atomic file writes, zero-dependency JSON helpers
+```
+
+## 📄 License
+
+[MIT](LICENSE)
