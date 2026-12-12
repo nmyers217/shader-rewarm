@@ -200,6 +200,9 @@ static void clean_temp_shard0(const char *cache_dir, const char *app_name) {
             continue;
         char hash_dir[SR_MAX_PATH];
         snprintf(hash_dir, sizeof(hash_dir), "%s/%s", gl_dir, de->d_name);
+        struct stat hst;
+        if (lstat(hash_dir, &hst) != 0 || !S_ISDIR(hst.st_mode))
+            continue;
         DIR *gd = opendir(hash_dir);
         if (!gd)
             continue;
@@ -207,10 +210,15 @@ static void clean_temp_shard0(const char *cache_dir, const char *app_name) {
         while ((gde = readdir(gd)) != NULL) {
             if (gde->d_name[0] == '.')
                 continue;
+            char gpu_dir[SR_MAX_PATH];
+            snprintf(gpu_dir, sizeof(gpu_dir), "%s/%s", hash_dir, gde->d_name);
+            struct stat gst;
+            if (lstat(gpu_dir, &gst) != 0 || !S_ISDIR(gst.st_mode))
+                continue;
             char p[SR_MAX_PATH];
-            snprintf(p, sizeof(p), "%s/%s/%s0.bin", hash_dir, gde->d_name, app_name);
+            snprintf(p, sizeof(p), "%s/%s0.bin", gpu_dir, app_name);
             unlink(p);
-            snprintf(p, sizeof(p), "%s/%s/%s0.toc", hash_dir, gde->d_name, app_name);
+            snprintf(p, sizeof(p), "%s/%s0.toc", gpu_dir, app_name);
             unlink(p);
         }
         closedir(gd);
@@ -246,6 +254,9 @@ static bool finalize_nvidia_prewarm(const char *cache_dir, const char *app_name,
             continue;
         char hash_dir[SR_MAX_PATH];
         snprintf(hash_dir, sizeof(hash_dir), "%s/%s", gl_dir, de->d_name);
+        struct stat hst;
+        if (lstat(hash_dir, &hst) != 0 || !S_ISDIR(hst.st_mode))
+            continue;
         DIR *gd = opendir(hash_dir);
         if (!gd)
             continue;

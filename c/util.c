@@ -54,7 +54,7 @@ bool sr_write_file_atomic(const char *path, const char *data, size_t len) {
     if (n < 0 || (size_t)n >= sizeof(tmp))
         return false;
 
-    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
     if (fd < 0)
         return false;
 
